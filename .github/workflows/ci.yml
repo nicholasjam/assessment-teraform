@@ -1,0 +1,189 @@
+# .github/workflows/ci.yml
+#
+# PR checks: lint, Terraform plan (per environment), security scanning.
+# Runs on every pull request targeting main.
+#
+# Auth: GitHub OIDC → GCP Workload Identity Federation.
+# No service account keys are stored in GitHub secrets.
+# See docs/adr/003-cicd-auth.md for the full rationale.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+  id-token: write   # Required for OIDC token exchange
+  pull-requests: write  # Required to post plan output as PR comment
+
+env:
+  TF_VERSION: "1.7.5"
+  TFLINT_VERSION: "0.50.3"
+  TRIVY_VERSION: "0.50.0"
+
+jobs:
+  # ── Terraform Lint ───────────────────────────────────────────────────────────
+  lint:
+    name: Terraform Lint & Format
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+        # fmt -check exits non-zero if any file needs reformatting.
+        # Enforcing this in CI prevents format drift without requiring
+        # developers to remember to run fmt locally.
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: TFLint
+        run: |
+          cd terraform
+          tflint --init
+          tflint --recursive
+
+  # ── Terraform Static Analysis (tfsec) ────────────────────────────────────────
+  security-scan:
+    name: Terraform Security Scan (tfsec)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run tfsec
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: terraform
+          soft_fail: false
+          # tfsec checks for hardcoded credentials, overly-permissive IAM,
+          # unencrypted resources, etc. Fail the PR on any HIGH/CRITICAL finding.
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform
+          framework: terraform
+          output_format: sarif
+          output_file_path: checkov.sarif
+          soft_fail: false
+
+      - name: Upload Checkov SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov.sarif
+
+  # ── Terraform Plan: Dev ───────────────────────────────────────────────────────
+  plan-dev:
+    name: Terraform Plan — dev
+    runs-on: ubuntu-latest
+    needs: [lint]
+    environment: dev
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_DEV }}
+          # WIF exchanges the GitHub OIDC token for a short-lived GCP access token.
+          # No long-lived key material is stored anywhere.
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config=environments/dev/backend.tf \
+            -input=false
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform -chdir=terraform plan \
+            -var-file=environments/dev/terraform.tfvars \
+            -input=false \
+            -no-color \
+            -out=tfplan-dev
+        continue-on-error: true
+
+      - name: Post Plan as PR Comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const output = `#### Terraform Plan — dev 🔍
+            \`\`\`
+            ${{ steps.plan.outputs.stdout }}
+            \`\`\`
+            *Pushed by @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            });
+
+      - name: Fail if plan errored
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  # ── Terraform Plan: Staging ──────────────────────────────────────────────────
+  plan-staging:
+    name: Terraform Plan — staging
+    runs-on: ubuntu-latest
+    needs: [lint]
+    environment: staging
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_STAGING }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config=environments/staging/backend.tf \
+            -input=false
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform -chdir=terraform plan \
+            -var-file=environments/staging/terraform.tfvars \
+            -input=false \
+            -no-color
+        continue-on-error: true
+
+      - name: Fail if plan errored
+        if: steps.plan.outcome == 'failure'
+        run: exit 1

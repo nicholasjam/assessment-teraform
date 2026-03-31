@@ -1,0 +1,318 @@
+# .github/workflows/deploy.yml
+#
+# Deployment pipeline: build → scan → deploy.
+# Triggered on push to main (post-merge).
+#
+# Environment promotion order: dev → staging → production
+#   dev:        auto-deploys on every merge to main
+#   staging:    auto-deploys after dev succeeds
+#   production: requires manual approval (GitHub environment protection rule)
+#
+# Container images are tagged with the full git SHA for traceability.
+# The production job pins images to the SHA rather than 'latest' so that
+# a concurrent push cannot change what gets deployed during the release window.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+env:
+  TF_VERSION: "1.7.5"
+  REGISTRY: "us-central1-docker.pkg.dev"
+
+jobs:
+  # ── Build & Push Container Images ────────────────────────────────────────────
+  build:
+    name: Build & Push Images
+    runs-on: ubuntu-latest
+
+    outputs:
+      api_image: ${{ steps.meta-api.outputs.tags }}
+      worker_image: ${{ steps.meta-worker.outputs.tags }}
+      image_tag: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Authenticate once with the dev project's Artifact Registry.
+      # All environments pull from the same registry; promotion is
+      # achieved by updating the Cloud Run service config, not re-pushing.
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_DEV }}
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker ${{ env.REGISTRY }} --quiet
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Docker meta — API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/api
+          tags: |
+            type=sha,prefix=,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Docker meta — Worker
+        id: meta-worker
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/worker
+          tags: |
+            type=sha,prefix=,format=long
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.api
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true   # Attach SLSA provenance attestation
+          sbom: true         # Generate and attach SBOM
+
+      - name: Build and push Worker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: Dockerfile.worker
+          push: true
+          tags: ${{ steps.meta-worker.outputs.tags }}
+          labels: ${{ steps.meta-worker.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+  # ── Container Image Security Scan ────────────────────────────────────────────
+  scan:
+    name: Trivy Image Scan
+    runs-on: ubuntu-latest
+    needs: build
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_DEV }}
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.REGISTRY }} --quiet
+
+      - name: Scan API image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/api:${{ github.sha }}"
+          format: "sarif"
+          output: "trivy-api.sarif"
+          severity: "CRITICAL,HIGH"
+          exit-code: "1"   # Fail on CRITICAL or HIGH CVEs
+
+      - name: Scan Worker image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/worker:${{ github.sha }}"
+          format: "sarif"
+          output: "trivy-worker.sarif"
+          severity: "CRITICAL,HIGH"
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "."
+
+  # ── Deploy to Dev ─────────────────────────────────────────────────────────────
+  deploy-dev:
+    name: Deploy — dev
+    runs-on: ubuntu-latest
+    needs: [build, scan]
+    environment: dev
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_DEV }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config=environments/dev/backend.tf \
+            -input=false
+
+      - name: Terraform Apply
+        run: |
+          terraform -chdir=terraform apply \
+            -var-file=environments/dev/terraform.tfvars \
+            -var="api_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/api:${{ github.sha }}" \
+            -var="worker_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/worker:${{ github.sha }}" \
+            -auto-approve \
+            -input=false
+
+      - name: Smoke Test
+        run: |
+          # Wait for Cloud Run to stabilize, then hit /healthz
+          sleep 15
+          LB_IP=$(terraform -chdir=terraform output -raw load_balancer_ip)
+          curl -sf --retry 3 --retry-delay 5 \
+            -H "Host: api-dev.example.com" \
+            "https://${LB_IP}/healthz" || exit 1
+
+  # ── Deploy to Staging ─────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy — staging
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    environment: staging  # Requires passing dev; can add approval here if desired
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_STAGING }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_STAGING }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # Copy the image from dev registry to staging registry.
+      # We promote the exact SHA that passed in dev — not a rebuild.
+      - name: Authenticate dev registry for copy
+        run: |
+          gcloud auth configure-docker ${{ env.REGISTRY }} --quiet
+
+      - name: Promote images to staging registry
+        run: |
+          gcloud container images add-tag \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/api:${{ github.sha }}" \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_STAGING }}/messaging/api:${{ github.sha }}" \
+            --quiet
+          gcloud container images add-tag \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/worker:${{ github.sha }}" \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_STAGING }}/messaging/worker:${{ github.sha }}" \
+            --quiet
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config=environments/staging/backend.tf \
+            -input=false
+
+      - name: Terraform Apply
+        run: |
+          terraform -chdir=terraform apply \
+            -var-file=environments/staging/terraform.tfvars \
+            -var="api_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_STAGING }}/messaging/api:${{ github.sha }}" \
+            -var="worker_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_STAGING }}/messaging/worker:${{ github.sha }}" \
+            -auto-approve \
+            -input=false
+
+  # ── Deploy to Production ──────────────────────────────────────────────────────
+  deploy-production:
+    name: Deploy — production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    # The 'production' GitHub environment should have:
+    #   - Required reviewers (at least 2)
+    #   - Deployment branch protection (main only)
+    #   - Wait timer: 5 minutes (gives time to catch staging issues)
+    environment: production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.GCP_DEPLOYER_SA_PROD }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Authenticate dev registry for copy
+        run: gcloud auth configure-docker ${{ env.REGISTRY }} --quiet
+
+      - name: Promote images to production registry
+        run: |
+          gcloud container images add-tag \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/api:${{ github.sha }}" \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/api:${{ github.sha }}" \
+            --quiet
+          gcloud container images add-tag \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_DEV }}/messaging/worker:${{ github.sha }}" \
+            "${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/worker:${{ github.sha }}" \
+            --quiet
+
+      - name: Terraform Init
+        run: |
+          terraform -chdir=terraform init \
+            -backend-config=environments/production/backend.tf \
+            -input=false
+
+      - name: Terraform Plan (explicit pre-apply check)
+        run: |
+          terraform -chdir=terraform plan \
+            -var-file=environments/production/terraform.tfvars \
+            -var="api_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/api:${{ github.sha }}" \
+            -var="worker_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/worker:${{ github.sha }}" \
+            -input=false \
+            -detailed-exitcode
+          # exit code 2 = changes to apply (expected); 0 = no changes; 1 = error
+
+      - name: Terraform Apply
+        run: |
+          terraform -chdir=terraform apply \
+            -var-file=environments/production/terraform.tfvars \
+            -var="api_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/api:${{ github.sha }}" \
+            -var="worker_image=${{ env.REGISTRY }}/${{ secrets.GCP_PROJECT_PROD }}/messaging/worker:${{ github.sha }}" \
+            -auto-approve \
+            -input=false
+
+      - name: Production Smoke Test
+        run: |
+          sleep 30
+          curl -sf --retry 5 --retry-delay 10 \
+            "https://api.example.com/healthz" || exit 1
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          # TODO: wire to PagerDuty / Slack webhook stored in secrets
+          echo "Production deployment failed for SHA ${{ github.sha }}"
+          exit 1
